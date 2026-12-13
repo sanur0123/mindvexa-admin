@@ -1,0 +1,158 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function isAdmin() {
+      return signedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true;
+    }
+    function isOwner(uid) { return signedIn() && request.auth.uid == uid; }
+
+    // A leaderboard entry written by the app (player's own entry only).
+    function validEntry(uid) {
+      let d = request.resource.data;
+      return d.keys().hasOnly(['uid', 'name', 'points', 'updatedAt'])
+        && d.uid == uid
+        && d.name is string && d.name.size() > 0 && d.name.size() <= 20
+        && d.points is int && d.points >= 0 && d.points <= 1000000
+        && d.updatedAt == request.time;
+    }
+
+    match /admins/{uid} {
+      allow read: if isOwner(uid) || isAdmin();
+      allow write: if false; // Bootstrap/change admin roles only through trusted Firebase console procedure.
+    }
+    match /puzzles/{id} {
+      allow read: if resource.data.status == 'PUBLISHED' || isAdmin();
+      allow create, update, delete: if isAdmin();
+    }
+    match /dailyChallenges/{dateKey} {
+      allow read: if resource.data.status == 'PUBLISHED' || isAdmin();
+      allow create, update, delete: if isAdmin();
+    }
+    match /puzzlePacks/{id} {
+      allow read: if resource.data.status == 'PUBLISHED' || isAdmin();
+      allow create, update, delete: if isAdmin();
+    }
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isAdmin();
+      allow create: if isOwner(uid);
+      allow update: if isOwner(uid) || isAdmin();
+      allow delete: if isOwner(uid) || isAdmin();
+      match /{subcollection}/{docId} {
+        allow read: if isOwner(uid) || isAdmin();
+        allow write: if isOwner(uid) && subcollection in ['stats','achievements','dailyCompletions'];
+      }
+    }
+    // Leaderboard: anyone can read. A signed-in player can create/raise ONLY their own entry.
+    // NOTE: scores come from the app on the player's device and are not independently verified.
+    match /leaderboard/{period}/entries/{uid} {
+      allow read: if true;
+      allow create: if isOwner(uid) && validEntry(uid);
+      allow update: if isOwner(uid) && validEntry(uid) && request.resource.data.points >= resource.data.points;
+      allow delete: if isOwner(uid) || isAdmin();
+    }
+    match /leaderboard/{period} { allow read: if true; allow write: if isAdmin(); }
+    match /moderationReports/{id} { allow read, write: if isAdmin(); }
+    match /subscriptions/{uid} {
+      allow read: if isOwner(uid) || isAdmin();
+      allow write: if false; // Play purchase verification backend only.
+    }
+    match /appSettings/{id} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+    match /adminMetrics/{document=**} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    // Invite codes: a signed-in player publishes their own code; anyone signed in can look a code up.
+    match /codes/{code} {
+      allow read: if signedIn();
+      allow create: if signedIn() && request.resource.data.keys().hasOnly(['uid', 'name'])
+        && request.resource.data.uid == request.auth.uid;
+      allow update: if signedIn() && resource.data.uid == request.auth.uid
+        && request.resource.data.keys().hasOnly(['uid', 'name'])
+        && request.resource.data.uid == request.auth.uid;
+      allow delete: if false;
+    }
+    // Referrals: one document per invited friend (document id = the friend's uid).
+    // The friend creates it (pending) and later marks it done; the inviter marks it claimed.
+    match /referrals/{friendUid} {
+      allow read: if isAdmin() || (signedIn() && (request.auth.uid == friendUid || request.auth.uid == resource.data.inviter));
+      allow create: if signedIn() && request.auth.uid == friendUid
+        && request.resource.data.keys().hasOnly(['inviter', 'code', 'status', 'claimed', 'createdAt'])
+        && request.resource.data.status == 'pending'
+        && request.resource.data.claimed == false
+        && request.resource.data.inviter != friendUid;
+      allow update: if signedIn() && (
+        (request.auth.uid == friendUid && resource.data.status == 'pending'
+          && request.resource.data.status == 'done'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']))
+        ||
+        (request.auth.uid == resource.data.inviter && resource.data.status == 'done'
+          && resource.data.claimed == false && request.resource.data.claimed == true
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['claimed']))
+      );
+      allow delete: if false;
+    }
+    // Friend battles: two players play the same puzzle (same seed); the faster time wins.
+    // Times are reported by the players' devices and are not independently verified.
+    match /battles/{code} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['game', 'seed', 'creator', 'creatorName', 'creatorTime',
+          'opponent', 'opponentName', 'opponentTime', 'status', 'creatorPaid', 'opponentPaid',
+          'entry', 'players', 'createdAt'])
+        && request.resource.data.creator == request.auth.uid
+        && request.resource.data.game in ['word', 'arrow']
+        && request.resource.data.status == 'open'
+        && request.resource.data.creatorTime == -1
+        && request.resource.data.opponentTime == -1
+        && request.resource.data.opponent == ''
+        && request.resource.data.creatorPaid == false
+        && request.resource.data.opponentPaid == false
+        && request.resource.data.entry == 20
+        && request.resource.data.players == [request.auth.uid];
+      allow update: if signedIn() && (
+        // a friend joins an open battle
+        (resource.data.status == 'open' && resource.data.creator != request.auth.uid
+          && request.resource.data.status == 'playing'
+          && request.resource.data.opponent == request.auth.uid
+          && request.resource.data.players == [resource.data.creator, request.auth.uid]
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'opponent', 'opponentName', 'players', 'joinedAt']))
+        // the creator cancels a battle nobody joined
+        || (resource.data.status == 'open' && resource.data.creator == request.auth.uid
+          && request.resource.data.status == 'cancelled'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']))
+        // the creator reports their time
+        || (request.auth.uid == resource.data.creator && resource.data.creatorTime == -1
+          && resource.data.status != 'cancelled'
+          && request.resource.data.creatorTime >= 0 && request.resource.data.creatorTime <= 9999
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['creatorTime']))
+        // the opponent reports their time
+        || (request.auth.uid == resource.data.opponent && resource.data.opponentTime == -1
+          && request.resource.data.opponentTime >= 0 && request.resource.data.opponentTime <= 9999
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['opponentTime']))
+        // the creator claims a win or a draw (or a win by forfeit after 24 hours)
+        || (request.auth.uid == resource.data.creator
+          && resource.data.creatorPaid == false && request.resource.data.creatorPaid == true
+          && resource.data.creatorTime >= 0
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['creatorPaid'])
+          && ((resource.data.opponentTime >= 0 && resource.data.creatorTime <= resource.data.opponentTime)
+            || (resource.data.opponentTime == -1 && resource.data.opponent != ''
+              && request.time > resource.data.joinedAt + duration.value(24, 'h'))))
+        // the opponent claims a win or a draw (or a win by forfeit after 24 hours)
+        || (request.auth.uid == resource.data.opponent
+          && resource.data.opponentPaid == false && request.resource.data.opponentPaid == true
+          && resource.data.opponentTime >= 0
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['opponentPaid'])
+          && ((resource.data.creatorTime >= 0 && resource.data.opponentTime <= resource.data.creatorTime)
+            || (resource.data.creatorTime == -1
+              && request.time > resource.data.createdAt + duration.value(24, 'h'))))
+      );
+      allow delete: if false;
+    }
+    match /{document=**} { allow read, write: if false; }
+  }
+}
