@@ -94,12 +94,49 @@ function periodId() {
   if (lbPeriod === 'country') return 'country-' + lbCountry;
   return lbCustom.trim();
 }
+let cleanDays = 7;
+// Finds "guest" players: leaderboard entries not updated for `days` days whose player has no Google backup (users/{uid}).
+async function findStaleGuests(days) {
+  const cutoff = Date.now() - days * 86400000;
+  const snap = await getDocs(query(collection(db, 'leaderboard', 'global', 'entries'), limit(500)));
+  const old = snap.docs.filter(d => { const t = d.data().updatedAt; return t && t.toDate && t.toDate().getTime() < cutoff; });
+  const guests = [];
+  for (let i = 0; i < old.length; i += 20) {
+    const chunk = old.slice(i, i + 20);
+    const checks = await Promise.all(chunk.map(d => getDoc(doc(db, 'users', d.id)).then(u => u.exists(), () => true)));
+    chunk.forEach((d, k) => { if (!checks[k]) guests.push({ id: d.id, name: d.data().name || '', points: d.data().points || 0 }); });
+  }
+  return guests;
+}
+async function removeFromAllBoards(uid) {
+  const ids = ['global', monthKey(), weekKey(), dayKey(), ...Object.keys(COUNTRIES).map(c => 'country-' + c)];
+  await Promise.allSettled(ids.map(p => deleteDoc(doc(db, 'leaderboard', p, 'entries', uid))));
+}
+async function runGuestCleanup() {
+  const days = Math.max(1, parseInt($('cleanDays').value, 10) || 7);
+  cleanDays = days;
+  $('cleanBtn').disabled = true; $('cleanBtn').textContent = 'Checking...';
+  try {
+    const guests = await findStaleGuests(days);
+    if (!guests.length) { toast('No guest players older than ' + days + ' days'); return; }
+    const batch = guests.slice(0, 100);
+    const list = batch.slice(0, 15).map(g => g.name + ' (' + g.points + ')').join(', ') + (batch.length > 15 ? ' ...' : '');
+    if (!confirm('Found ' + guests.length + ' guest player(s) inactive for ' + days + '+ days.\n\nDelete ' + batch.length + ' now from all boards?\n' + list + '\n\nGoogle-signed-in players are never deleted.')) return;
+    for (let i = 0; i < batch.length; i += 5) await Promise.all(batch.slice(i, i + 5).map(g => removeFromAllBoards(g.id)));
+    toast('Deleted ' + batch.length + ' guest player(s)' + (guests.length > batch.length ? ' - run again for the rest' : ''));
+  } catch (e) {
+    console.error(e); notice('Cleanup error: ' + (e.code || e.message));
+  } finally { render(); }
+}
 async function renderLiveLeaderboard() {
   const pid = periodId();
   const rows = pid ? await board(pid, 100) : [];
   const opt = (v, t) => `<option value="${v}" ${lbPeriod === v ? 'selected' : ''}>${t}</option>`;
   const copts = Object.entries(COUNTRIES).map(([c, n]) => `<option value="${c}" ${lbCountry === c ? 'selected' : ''}>${c} - ${esc(n)}</option>`).join('');
-  $('content').innerHTML = `<div class="toolbar">
+  $('content').innerHTML = `<div class="panel"><div class="panel-head"><h2>Clean up guest players</h2></div>
+    <p class="muted-note" style="margin-bottom:10px">Deletes players who never signed in with Google and have not scored for the chosen number of days. Players signed in with Google are never deleted. Run it when you like (for example once a week).</p>
+    <div class="toolbar"><span>Inactive for</span><input id="cleanDays" type="number" min="1" value="${cleanDays}" style="width:80px"><span>days</span><button class="primary" id="cleanBtn">Clean up guests</button></div></div>
+  <div class="toolbar">
     <select id="lbSel">${opt('global', 'Global')}${opt('month', 'This month')}${opt('week', 'This week')}${opt('day', 'Today')}${opt('country', 'Country')}${opt('custom', 'Custom id')}</select>
     ${lbPeriod === 'country' ? `<select id="lbCountry">${copts}</select>` : ''}
     ${lbPeriod === 'custom' ? `<input id="lbCustom" placeholder="e.g. 2026-11 or 2026-W48 or day-2026-12-01" value="${esc(lbCustom)}"><button class="ghost" id="lbGo">Show</button>` : ''}
@@ -110,6 +147,7 @@ async function renderLiveLeaderboard() {
   <td><div class="row-actions"><button class="text-btn danger" data-del="${esc(r.id)}">Remove here</button><button class="text-btn danger" data-delall="${esc(r.id)}">Remove everywhere</button></div></td></tr>`).join('') || '<tr><td colspan="6" class="empty">No entries on this board</td></tr>'}
   </tbody></table></div>
   <p class="muted-note">"Remove here" deletes the player from this board only. "Remove everywhere" deletes them from Global, this month/week/day and all country boards. The app re-adds a player the next time they score, so this is a cleanup tool, not a ban.</p>`;
+  $('cleanBtn').onclick = runGuestCleanup;
   $('lbSel').onchange = e => { lbPeriod = e.target.value; render(); };
   if ($('lbCountry')) $('lbCountry').onchange = e => { lbCountry = e.target.value; render(); };
   if ($('lbGo')) $('lbGo').onclick = () => { lbCustom = $('lbCustom').value; render(); };
