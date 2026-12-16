@@ -193,7 +193,67 @@ async function renderInvites() {
   </tbody></table></div>`;
 }
 
-async function render(){if(!currentUser&&!demo)return;const title=config[activePage]?.title||({overview:'Overview',analytics:'Analytics',battles:'Battles',invites:'Invites'}[activePage]);$('pageTitle').textContent=title;$('crumb').textContent='WORKSPACE / '+activePage.toUpperCase();if(!demo){try{if(activePage==='overview'){await renderLiveOverview();const liveHtml=$('content').innerHTML;try{await renderOverview()}catch(e){console.error(e)}$('content').innerHTML=liveHtml+'<div class="section-title">Content tools</div>'+$('content').innerHTML;bindGo();return}if(activePage==='leaderboard')return await renderLiveLeaderboard();if(activePage==='battles')return await renderBattles();if(activePage==='invites')return await renderInvites()}catch(e){console.error(e);$('content').innerHTML='<div class="empty">Could not load data.</div>';notice('Error: '+(e.code||e.message)+(String(e.code).includes('permission')?' - publish the latest firestore.rules in Firebase.':''));return}}else if(activePage==='battles'||activePage==='invites'){$('content').innerHTML='<div class="empty">This page is available after signing in with Firebase.</div>';return}if(activePage==='overview')return renderOverview();if(activePage==='analytics')return renderAnalytics();if(activePage==='leaderboard'||activePage==='users'||activePage==='subscriptions'||config[activePage])return renderTable(activePage)}
+// Lists only guest players (leaderboard rows with no Google backup in users/{uid}); Google players are never shown here.
+async function renderGuests() {
+  $('content').innerHTML = '<div class="empty">Checking players...</div>';
+  const snap = await getDocs(query(collection(db, 'leaderboard', 'global', 'entries'), limit(500)));
+  const all = snap.docs;
+  const guests = [];
+  for (let i = 0; i < all.length; i += 20) {
+    const chunk = all.slice(i, i + 20);
+    const checks = await Promise.all(chunk.map(d => getDoc(doc(db, 'users', d.id)).then(u => u.exists(), () => true)));
+    chunk.forEach((d, k) => { if (!checks[k]) guests.push({ id: d.id, ...d.data() }); });
+  }
+  guests.sort((a, b) => (b.points || 0) - (a.points || 0));
+  $('content').innerHTML = `<div class="grid">${metric('Guest players', guests.length, 'Not signed in with Google')}${metric('Google players', all.length - guests.length, 'Protected, not shown here')}</div>
+  <div class="toolbar"><button class="danger" id="gDelAll" ${guests.length ? '' : 'disabled'}>Delete all ${guests.length} guests</button></div>
+  <div class="table-wrap"><table><thead><tr><th>#</th><th>Name</th><th>Points</th><th>Updated</th><th>Player id</th><th></th></tr></thead><tbody>
+  ${guests.map((g, i) => `<tr><td class="rank">${i + 1}</td><td>${esc(g.name || '')}</td><td>${esc(g.points || 0)}</td><td>${esc(fmtDate(g.updatedAt))}</td><td class="mono">${esc(g.id)}</td><td><button class="text-btn danger" data-gdel="${esc(g.id)}">Delete</button></td></tr>`).join('') || '<tr><td colspan="6" class="empty">No guest players</td></tr>'}
+  </tbody></table></div>
+  <p class="muted-note">Shows leaderboard rows whose player never signed in with Google (no saved backup). Delete removes the player from Global, this month/week/day and all country boards. Players signed in with Google are never listed or deleted here. Checks the latest 500 Global rows.</p>`;
+  document.querySelectorAll('[data-gdel]').forEach(b => b.onclick = async () => {
+    if (!confirm('Delete this guest player from all boards?')) return;
+    await removeFromAllBoards(b.dataset.gdel); toast('Deleted'); render();
+  });
+  if ($('gDelAll')) $('gDelAll').onclick = async () => {
+    const batch = guests.slice(0, 100);
+    if (!confirm('Delete ' + batch.length + ' guest player(s) from all boards?\n\nGoogle-signed-in players are not included.')) return;
+    for (let i = 0; i < batch.length; i += 5) await Promise.all(batch.slice(i, i + 5).map(g => removeFromAllBoards(g.id)));
+    toast('Deleted ' + batch.length + (guests.length > batch.length ? ' - run again for the rest' : '')); render();
+  };
+}
+
+async function renderAnnounce() {
+  const snap = await getDocs(query(collection(db, 'announcements'), orderBy('createdAt', 'desc'), limit(50)));
+  const rows = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  $('content').innerHTML = `<div class="panel"><div class="panel-head"><h2>Send a message to all players</h2></div>
+  <p class="muted-note" style="margin-bottom:12px">Players see it inside the app when they tap the bell on the Home screen. A red dot shows until they open it.</p>
+  <div class="field" style="margin-bottom:10px"><input id="anTitle" placeholder="Title (max 60 characters)" maxlength="60" style="width:100%"></div>
+  <div class="field" style="margin-bottom:12px"><textarea id="anBody" placeholder="Message (max 300 characters)" maxlength="300" rows="4" style="width:100%"></textarea></div>
+  <button class="primary" id="anSend">Send to all players</button></div>
+  <div class="section-title">Sent messages</div>
+  <div class="table-wrap"><table><thead><tr><th>Title</th><th>Message</th><th>Sent</th><th>Actions</th></tr></thead><tbody>
+  ${rows.map(r => `<tr><td>${esc(r.title || '')}</td><td>${esc(r.body || '')}</td><td>${esc(fmtDate(r.createdAt))}</td><td><button class="danger" data-an-del="${esc(r.id)}">Delete</button></td></tr>`).join('') || '<tr><td colspan="4" class="empty">No messages yet</td></tr>'}
+  </tbody></table></div>`;
+  $('anSend').onclick = async () => {
+    const title = $('anTitle').value.trim();
+    const body = $('anBody').value.trim();
+    if (!title || !body) { toast('Write a title and a message'); return; }
+    if (!confirm('Send this message to ALL players?')) return;
+    try {
+      await addDoc(collection(db, 'announcements'), { title: title.slice(0, 60), body: body.slice(0, 300), active: true, createdAt: serverTimestamp() });
+      toast('Message sent');
+      render();
+    } catch (e) { console.error(e); notice('Could not send: ' + (e.code || e.message)); }
+  };
+  document.querySelectorAll('[data-an-del]').forEach(b => b.onclick = async () => {
+    if (!confirm('Delete this message for everyone?')) return;
+    try { await deleteDoc(doc(db, 'announcements', b.dataset.anDel)); toast('Deleted'); render(); }
+    catch (e) { console.error(e); notice('Could not delete: ' + (e.code || e.message)); }
+  });
+}
+
+async function render(){if(!currentUser&&!demo)return;const title=config[activePage]?.title||({overview:'Overview',analytics:'Analytics',battles:'Battles',invites:'Invites',announce:'Notifications',guests:'Guest players'}[activePage]);$('pageTitle').textContent=title;$('crumb').textContent='WORKSPACE / '+activePage.toUpperCase();if(!demo){try{if(activePage==='overview'){await renderLiveOverview();const liveHtml=$('content').innerHTML;try{await renderOverview()}catch(e){console.error(e)}$('content').innerHTML=liveHtml+'<div class="section-title">Content tools</div>'+$('content').innerHTML;bindGo();return}if(activePage==='leaderboard')return await renderLiveLeaderboard();if(activePage==='battles')return await renderBattles();if(activePage==='invites')return await renderInvites();if(activePage==='announce')return await renderAnnounce();if(activePage==='guests')return await renderGuests()}catch(e){console.error(e);$('content').innerHTML='<div class="empty">Could not load data.</div>';notice('Error: '+(e.code||e.message)+(String(e.code).includes('permission')?' - publish the latest firestore.rules in Firebase.':''));return}}else if(activePage==='battles'||activePage==='invites'||activePage==='announce'||activePage==='guests'){$('content').innerHTML='<div class="empty">This page is available after signing in with Firebase.</div>';return}if(activePage==='overview')return renderOverview();if(activePage==='analytics')return renderAnalytics();if(activePage==='leaderboard'||activePage==='users'||activePage==='subscriptions'||config[activePage])return renderTable(activePage)}
 async function renderOverview(){const [p,d,u,s,l]=await Promise.all(['puzzles','dailyChallenges','users','subscriptions','leaderboard'].map(getRows));const published=p.filter(x=>x.status==='PUBLISHED').length;const active=s.filter(x=>x.status==='ACTIVE').length;$('content').innerHTML=`<div class="grid">${metric('Total puzzles',p.length,'Across all puzzle modes')}${metric('Published puzzles',published,'Available to clients')}${metric('Scheduled challenges',d.length,'Daily challenge records')}${metric('Active premium',active,'Verified subscription records')}</div><div class="panel"><div class="panel-head"><h2>Content operations</h2><span class="tag green">${demo?'DEMO':'CONNECTED'}</span></div><div class="quick-grid"><div class="quick"><b>▧ Puzzle library</b><span>${p.length} puzzle records · ${published} published</span></div><div class="quick"><b>◷ Daily challenges</b><span>${d.length} scheduled challenge records</span></div><div class="quick"><b>♜ Leaderboard</b><span>${l.length} visible sample entries</span></div></div></div><div class="panel"><div class="panel-head"><h2>Admin quick actions</h2></div><div class="toolbar"><button class="primary" data-go="puzzles">Manage puzzles</button><button class="ghost" data-go="daily">Schedule daily challenge</button><button class="ghost" data-go="packs">Publish a pack</button><button class="ghost" data-go="settings">App settings</button></div><p class="muted-note">Use a reviewer workflow before publishing competitive daily content. Production leaderboard scores and subscription entitlements must be verified by trusted backend services, not edited directly from this panel.</p></div>`;bindGo()}
 async function renderAnalytics(){const [p,d,u,s,l]=await Promise.all(['puzzles','dailyChallenges','users','subscriptions','leaderboard'].map(getRows));$('content').innerHTML=`<div class="grid">${metric('Registered users',u.length,'Current user records')}${metric('Premium subscriptions',s.filter(x=>x.status==='ACTIVE').length,'Active status records')}${metric('Puzzle catalogue',p.length,'All statuses')}${metric('Daily challenge records',d.length,'Scheduled/published')}</div><div class="panel"><h2>Analytics integration</h2><p>Live DAU, retention, revenue and funnel analytics are not calculated by this lightweight console. Connect Firebase Analytics / BigQuery export and populate a secured <code>adminMetrics/daily</code> aggregate from scheduled backend jobs.</p><div class="stat-line"><span>Firebase Analytics</span><span class="tag orange">Setup required</span></div><div class="stat-line"><span>Crashlytics</span><span class="tag orange">Setup required</span></div><div class="stat-line"><span>Revenue / renewal metrics</span><span class="tag orange">Play Developer API required</span></div></div>`}
 async function renderTable(page){const c=config[page],rows=await getRows(c.collection);let cols=page==='puzzles'?['title','type','difficulty','status','language']:page==='daily'?['dateKey','easyPuzzleId','mediumPuzzleId','hardPuzzleId','status']:page==='packs'?['title','version','language','puzzleCount','status','isPremium']:page==='leaderboard'?['displayName','score','period','countryCode','reviewStatus']:page==='users'?['displayName','email','countryCode','status']:page==='subscriptions'?['uid','productId','basePlan','status','expiresAt']:['id','dailyQuestEnabled','leaderboardEnabled','maintenanceMode','minimumAppVersion'];
