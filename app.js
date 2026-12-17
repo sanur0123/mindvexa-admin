@@ -223,6 +223,64 @@ async function renderGuests() {
   };
 }
 
+// Player reports from the app (leaderboard > tap a player > Report). Ban = removed from all boards and blocked from writing again.
+async function renderReports() {
+  const [rs, bs] = await Promise.all([
+    getDocs(query(collection(db, 'moderationReports'), orderBy('createdAt', 'desc'), limit(100))),
+    getDocs(query(collection(db, 'leaderboardBans'), limit(100)))
+  ]);
+  const reports = rs.docs.map(d => ({ id: d.id, ...d.data() }));
+  const bans = bs.docs.map(d => ({ id: d.id, ...d.data() }));
+  const open = reports.filter(r => (r.status || 'open').toLowerCase() === 'open');
+  $('content').innerHTML = `<div class="grid">${metric('Open reports', open.length, 'Waiting for a decision')}${metric('Banned players', bans.length, 'Cannot appear on the leaderboard')}</div>
+  <div class="section-title">Reports</div>
+  <div class="table-wrap"><table><thead><tr><th>When</th><th>Player</th><th>Reason</th><th>Status</th><th>Actions</th></tr></thead><tbody>
+  ${reports.map(r => `<tr><td>${esc(fmtDate(r.createdAt))}</td><td>${esc(r.targetName || r.entryId || '')}<div class="muted-note mono">${esc(r.targetUid || '')}</div></td><td>${esc(r.reason || '')}</td><td>${esc(r.status || 'open')}</td><td><div class="row-actions">
+    ${r.targetUid ? `<button class="text-btn" data-rp-fix="${esc(r.id)}" data-uid="${esc(r.targetUid)}" data-name="${esc(r.targetName || '')}" data-reason="${esc(r.reason || '')}">Ask to change</button><button class="text-btn danger" data-rp-ban="${esc(r.id)}" data-uid="${esc(r.targetUid)}" data-name="${esc(r.targetName || '')}">Remove &amp; ban</button><button class="text-btn" data-rp-rm="${esc(r.targetUid)}">Remove row</button>` : ''}
+    <button class="text-btn" data-rp-dismiss="${esc(r.id)}">Dismiss</button></div></td></tr>`).join('') || '<tr><td colspan="5" class="empty">No reports</td></tr>'}
+  </tbody></table></div>
+  <div class="section-title">Banned or asked to change</div>
+  <div class="table-wrap"><table><thead><tr><th>Player</th><th>Type</th><th>Since</th><th>Actions</th></tr></thead><tbody>
+  ${bans.map(b => `<tr><td>${esc(b.name || '')}<div class="muted-note mono">${esc(b.id)}</div></td><td>${b.mode === 'fix' ? 'Asked to change ' + esc(b.what || '') : 'Banned'}</td><td>${esc(fmtDate(b.createdAt))}</td><td><button class="text-btn" data-unban="${esc(b.id)}">Unban</button></td></tr>`).join('') || '<tr><td colspan="4" class="empty">Nobody is banned</td></tr>'}
+  </tbody></table></div>
+  <p class="muted-note">Ask to change hides the player and shows them a message the next time they open the app. They must change their name or photo before they can continue, and then they appear again by themselves. Remove &amp; ban deletes the player from every leaderboard and stops the app from writing their row again. Remove row only deletes the row, and it can come back on their next score. Unban lets them appear again.</p>`;
+  const done = async (fn, msg) => { try { await fn(); toast(msg); render(); } catch (e) { console.error(e); notice('Error: ' + (e.code || e.message)); } };
+  document.querySelectorAll('[data-rp-ban]').forEach(b => b.onclick = () => {
+    if (!confirm('Remove ' + (b.dataset.name || 'this player') + ' from all leaderboards and ban them?')) return;
+    done(async () => {
+      await setDoc(doc(db, 'leaderboardBans', b.dataset.uid), { name: (b.dataset.name || '').slice(0, 40), mode: 'ban', createdAt: serverTimestamp(), bannedBy: currentUser.uid });
+      await removeFromAllBoards(b.dataset.uid);
+      await updateDoc(doc(db, 'moderationReports', b.dataset.rpBan), { status: 'actioned' });
+    }, 'Player removed and banned');
+  });
+  document.querySelectorAll('[data-rp-fix]').forEach(b => b.onclick = () => {
+    const reason = (b.dataset.reason || '').toLowerCase();
+    const def = reason.includes('photo') ? 'photo' : reason.includes('name') ? 'name' : 'both';
+    const what = (prompt('What must ' + (b.dataset.name || 'the player') + ' change?\nType: name, photo or both', def) || '').trim().toLowerCase();
+    if (!['name', 'photo', 'both'].includes(what)) { if (what) toast('Type name, photo or both'); return; }
+    const msg = what === 'name' ? 'Your name broke the community rules. Please choose a new name.'
+      : what === 'photo' ? 'Your profile photo broke the community rules. Please remove it.'
+      : 'Your name or photo broke the community rules. Please update both.';
+    done(async () => {
+      await setDoc(doc(db, 'leaderboardBans', b.dataset.uid), { name: (b.dataset.name || '').slice(0, 40), mode: 'fix', what, message: msg, createdAt: serverTimestamp(), bannedBy: currentUser.uid });
+      await removeFromAllBoards(b.dataset.uid);
+      await updateDoc(doc(db, 'moderationReports', b.dataset.rpFix), { status: 'asked to change' });
+    }, 'Player will be asked to change ' + what);
+  });
+  document.querySelectorAll('[data-rp-rm]').forEach(b => b.onclick = () => {
+    if (!confirm('Delete this player\'s leaderboard rows? They can come back on their next score.')) return;
+    done(() => removeFromAllBoards(b.dataset.rpRm), 'Rows deleted');
+  });
+  document.querySelectorAll('[data-rp-dismiss]').forEach(b => b.onclick = () => {
+    if (!confirm('Dismiss and delete this report?')) return;
+    done(() => deleteDoc(doc(db, 'moderationReports', b.dataset.rpDismiss)), 'Dismissed');
+  });
+  document.querySelectorAll('[data-unban]').forEach(b => b.onclick = () => {
+    if (!confirm('Allow this player on the leaderboard again?')) return;
+    done(() => deleteDoc(doc(db, 'leaderboardBans', b.dataset.unban)), 'Unbanned');
+  });
+}
+
 async function renderAnnounce() {
   const snap = await getDocs(query(collection(db, 'announcements'), orderBy('createdAt', 'desc'), limit(50)));
   const rows = snap.docs.map(d => ({ id: d.id, ...d.data() }));
@@ -253,7 +311,7 @@ async function renderAnnounce() {
   });
 }
 
-async function render(){if(!currentUser&&!demo)return;const title=config[activePage]?.title||({overview:'Overview',analytics:'Analytics',battles:'Battles',invites:'Invites',announce:'Notifications',guests:'Guest players'}[activePage]);$('pageTitle').textContent=title;$('crumb').textContent='WORKSPACE / '+activePage.toUpperCase();if(!demo){try{if(activePage==='overview'){await renderLiveOverview();const liveHtml=$('content').innerHTML;try{await renderOverview()}catch(e){console.error(e)}$('content').innerHTML=liveHtml+'<div class="section-title">Content tools</div>'+$('content').innerHTML;bindGo();return}if(activePage==='leaderboard')return await renderLiveLeaderboard();if(activePage==='battles')return await renderBattles();if(activePage==='invites')return await renderInvites();if(activePage==='announce')return await renderAnnounce();if(activePage==='guests')return await renderGuests()}catch(e){console.error(e);$('content').innerHTML='<div class="empty">Could not load data.</div>';notice('Error: '+(e.code||e.message)+(String(e.code).includes('permission')?' - publish the latest firestore.rules in Firebase.':''));return}}else if(activePage==='battles'||activePage==='invites'||activePage==='announce'||activePage==='guests'){$('content').innerHTML='<div class="empty">This page is available after signing in with Firebase.</div>';return}if(activePage==='overview')return renderOverview();if(activePage==='analytics')return renderAnalytics();if(activePage==='leaderboard'||activePage==='users'||activePage==='subscriptions'||config[activePage])return renderTable(activePage)}
+async function render(){if(!currentUser&&!demo)return;const title=config[activePage]?.title||({overview:'Overview',analytics:'Analytics',battles:'Battles',invites:'Invites',announce:'Notifications',guests:'Guest players',reports:'Reports'}[activePage]);$('pageTitle').textContent=title;$('crumb').textContent='WORKSPACE / '+activePage.toUpperCase();if(!demo){try{if(activePage==='overview'){await renderLiveOverview();const liveHtml=$('content').innerHTML;try{await renderOverview()}catch(e){console.error(e)}$('content').innerHTML=liveHtml+'<div class="section-title">Content tools</div>'+$('content').innerHTML;bindGo();return}if(activePage==='leaderboard')return await renderLiveLeaderboard();if(activePage==='battles')return await renderBattles();if(activePage==='invites')return await renderInvites();if(activePage==='announce')return await renderAnnounce();if(activePage==='guests')return await renderGuests();if(activePage==='reports')return await renderReports()}catch(e){console.error(e);$('content').innerHTML='<div class="empty">Could not load data.</div>';notice('Error: '+(e.code||e.message)+(String(e.code).includes('permission')?' - publish the latest firestore.rules in Firebase.':''));return}}else if(activePage==='battles'||activePage==='invites'||activePage==='announce'||activePage==='guests'||activePage==='reports'){$('content').innerHTML='<div class="empty">This page is available after signing in with Firebase.</div>';return}if(activePage==='overview')return renderOverview();if(activePage==='analytics')return renderAnalytics();if(activePage==='leaderboard'||activePage==='users'||activePage==='subscriptions'||config[activePage])return renderTable(activePage)}
 async function renderOverview(){const [p,d,u,s,l]=await Promise.all(['puzzles','dailyChallenges','users','subscriptions','leaderboard'].map(getRows));const published=p.filter(x=>x.status==='PUBLISHED').length;const active=s.filter(x=>x.status==='ACTIVE').length;$('content').innerHTML=`<div class="grid">${metric('Total puzzles',p.length,'Across all puzzle modes')}${metric('Published puzzles',published,'Available to clients')}${metric('Scheduled challenges',d.length,'Daily challenge records')}${metric('Active premium',active,'Verified subscription records')}</div><div class="panel"><div class="panel-head"><h2>Content operations</h2><span class="tag green">${demo?'DEMO':'CONNECTED'}</span></div><div class="quick-grid"><div class="quick"><b>▧ Puzzle library</b><span>${p.length} puzzle records · ${published} published</span></div><div class="quick"><b>◷ Daily challenges</b><span>${d.length} scheduled challenge records</span></div><div class="quick"><b>♜ Leaderboard</b><span>${l.length} visible sample entries</span></div></div></div><div class="panel"><div class="panel-head"><h2>Admin quick actions</h2></div><div class="toolbar"><button class="primary" data-go="puzzles">Manage puzzles</button><button class="ghost" data-go="daily">Schedule daily challenge</button><button class="ghost" data-go="packs">Publish a pack</button><button class="ghost" data-go="settings">App settings</button></div><p class="muted-note">Use a reviewer workflow before publishing competitive daily content. Production leaderboard scores and subscription entitlements must be verified by trusted backend services, not edited directly from this panel.</p></div>`;bindGo()}
 async function renderAnalytics(){const [p,d,u,s,l]=await Promise.all(['puzzles','dailyChallenges','users','subscriptions','leaderboard'].map(getRows));$('content').innerHTML=`<div class="grid">${metric('Registered users',u.length,'Current user records')}${metric('Premium subscriptions',s.filter(x=>x.status==='ACTIVE').length,'Active status records')}${metric('Puzzle catalogue',p.length,'All statuses')}${metric('Daily challenge records',d.length,'Scheduled/published')}</div><div class="panel"><h2>Analytics integration</h2><p>Live DAU, retention, revenue and funnel analytics are not calculated by this lightweight console. Connect Firebase Analytics / BigQuery export and populate a secured <code>adminMetrics/daily</code> aggregate from scheduled backend jobs.</p><div class="stat-line"><span>Firebase Analytics</span><span class="tag orange">Setup required</span></div><div class="stat-line"><span>Crashlytics</span><span class="tag orange">Setup required</span></div><div class="stat-line"><span>Revenue / renewal metrics</span><span class="tag orange">Play Developer API required</span></div></div>`}
 async function renderTable(page){const c=config[page],rows=await getRows(c.collection);let cols=page==='puzzles'?['title','type','difficulty','status','language']:page==='daily'?['dateKey','easyPuzzleId','mediumPuzzleId','hardPuzzleId','status']:page==='packs'?['title','version','language','puzzleCount','status','isPremium']:page==='leaderboard'?['displayName','score','period','countryCode','reviewStatus']:page==='users'?['displayName','email','countryCode','status']:page==='subscriptions'?['uid','productId','basePlan','status','expiresAt']:['id','dailyQuestEnabled','leaderboardEnabled','maintenanceMode','minimumAppVersion'];
